@@ -14,3 +14,8 @@ venv/
 *_preview.jpg
 *_preview.png
 exe_verified.jpg
+
+# Local Agent Workspace & Handover docs
+.agents/
+*HANDOVER*.md
+
