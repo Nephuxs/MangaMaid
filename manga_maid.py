@@ -8,6 +8,7 @@ Window Size: 1280x720 (16:9 Widescreen Split-Column Layout)
 import base64
 import concurrent.futures
 import ctypes
+import functools
 import html
 import json
 import logging
@@ -29,8 +30,7 @@ except ImportError:
     winsound = None
 
 import requests
-import gallery_dl
-from gallery_dl import config, exception, extractor, job, output
+from gallery_dl import config, extractor, job, output
 from gallery_dl.extractor.message import Message
 from gallery_dl.extractor.utils import mangafire_vrf
 from gallery_dl.postprocessor import zip as pp_zip
@@ -130,6 +130,19 @@ class SoundManager:
                 except Exception:
                     pass
                 self._bgm_proc = None
+
+    def cleanup(self):
+        """Stops BGM and releases any open Windows MCI audio aliases on exit."""
+        self.stop_bgm()
+        if sys.platform == "win32":
+            with self._lock:
+                try:
+                    winmm = ctypes.windll.winmm
+                    buf = ctypes.create_unicode_buffer(64)
+                    for alias in ("mangamaid_click", "mangamaid_complete"):
+                        winmm.mciSendStringW(f"close {alias}", buf, 63, 0)
+                except Exception:
+                    pass
 
     def set_bgm_enabled(self, enabled: bool):
         self.bgm_enabled = enabled
@@ -245,6 +258,17 @@ class MangaMaidDownloadJob(job.DownloadJob):
         self._on_chapter_start = on_chapter_start
         self._on_expected_pages = on_expected_pages
 
+    @staticmethod
+    def _ensure_manga_title(kwdict: dict):
+        """Ensures '{manga}' is always populated even on single-gallery extractors."""
+        if not kwdict.get("manga"):
+            fallback_title = (
+                kwdict.get("title")
+                or kwdict.get("title_en")
+                or str(kwdict.get("gallery_id") or "Gallery")
+            )
+            kwdict["manga"] = sanitize_filename(fallback_title)
+
     def dispatch(self, messages):
         if not self._is_root:
             return super().dispatch(messages)
@@ -270,14 +294,7 @@ class MangaMaidDownloadJob(job.DownloadJob):
                             queued_chapters.append((furl, follow_kwdict.copy()))
                     follow_urls = None
 
-                # Ensure "{manga}" is always populated even on single-gallery extractors
-                if not kwdict.get("manga"):
-                    fallback_title = (
-                        kwdict.get("title")
-                        or kwdict.get("title_en")
-                        or str(kwdict.get("gallery_id") or "Gallery")
-                    )
-                    kwdict["manga"] = sanitize_filename(fallback_title)
+                self._ensure_manga_title(kwdict)
 
                 if self._on_expected_pages and kwdict.get("count"):
                     try:
@@ -305,13 +322,7 @@ class MangaMaidDownloadJob(job.DownloadJob):
                     self._on_total_chapters = None
                 if metadata_url is not None:
                     kwdict[metadata_url] = url
-                if not kwdict.get("manga"):
-                    fallback_title = (
-                        kwdict.get("title")
-                        or kwdict.get("title_en")
-                        or str(kwdict.get("gallery_id") or "Gallery")
-                    )
-                    kwdict["manga"] = sanitize_filename(fallback_title)
+                self._ensure_manga_title(kwdict)
                 if "page" not in kwdict and "num" in kwdict:
                     kwdict["page"] = kwdict["num"]
                 self.update_kwdict(kwdict)
@@ -367,7 +378,6 @@ def extract_custom_gallery_pages(
         return None
 
     parsed = urllib.parse.urlparse(url)
-    host = parsed.netloc.lower().removeprefix("www.")
     headers = {"User-Agent": UA_STRING, "Referer": f"{parsed.scheme}://{parsed.netloc}/"}
 
     # 1. HentaiVox (hentaivox.com/view/<id>)
@@ -414,16 +424,6 @@ def extract_custom_gallery_pages(
         clean_title = re.sub(
             r"\s*(?:-\s*Page\s*\d+)?\s*(?:-\s*HentaiPaw.*)$", "", raw_title, flags=re.I
         ).strip()
-        cdn_urls = list(
-            dict.fromkeys(
-                re.findall(
-                    rf"https://cdn\.imagedeliveries\.com/{aid}/[a-f0-9]+/(\d+)\.(webp|jpg|jpeg|png|gif)",
-                    r.text,
-                    re.I,
-                )
-            )
-        )
-        # Re-extract full URLs preserving order
         full_matches = re.findall(
             rf"(https://cdn\.imagedeliveries\.com/{aid}/[a-f0-9]+/(\d+)\.(webp|jpg|jpeg|png|gif))",
             r.text,
@@ -552,30 +552,32 @@ def extract_custom_gallery_pages(
         viewer_url = f"https://{domain}/{view_prefix}/{gid}/1/"
         gal_url = f"https://{domain}/{gal_prefix}/{gid}/"
 
-        rv = requests.get(viewer_url, headers=headers, timeout=15)
-        # Case A: Modern readerApp + readerPagesJson (HentaiEnvy, HentaiRox, HentaiZap)
-        m_json = re.search(
-            r'id="readerPagesJson"[^>]*>(.*?)</script>', rv.text, re.S | re.I
-        )
-        m_base = re.search(r'data-reader-image-base="([^"]+)"', rv.text, re.I)
-        if m_json and m_base:
-            img_base = m_base.group(1).rstrip("/")
-            m_seo = re.search(r'data-reader-seo-title="([^"]+)"', rv.text, re.I)
-            clean_title = m_seo.group(1) if m_seo else f"{site_label}_{gid}"
-            pages_list = json.loads(m_json.group(1))
-            pages = [
-                (
-                    int(item["page"]),
-                    item.get("ext", "webp").lstrip("."),
-                    f"{img_base}/{item['page']}.{item.get('ext', 'webp').lstrip('.')}",
-                )
-                for item in pages_list
-            ]
-            if pages:
-                return site_label, clean_title, pages, viewer_url
+        with requests.Session() as sess:
+            sess.headers.update(headers)
+            rv = sess.get(viewer_url, timeout=15)
+            # Case A: Modern readerApp + readerPagesJson (HentaiEnvy, HentaiRox, HentaiZap)
+            m_json = re.search(
+                r'id="readerPagesJson"[^>]*>(.*?)</script>', rv.text, re.S | re.I
+            )
+            m_base = re.search(r'data-reader-image-base="([^"]+)"', rv.text, re.I)
+            if m_json and m_base:
+                img_base = m_base.group(1).rstrip("/")
+                m_seo = re.search(r'data-reader-seo-title="([^"]+)"', rv.text, re.I)
+                clean_title = m_seo.group(1) if m_seo else f"{site_label}_{gid}"
+                pages_list = json.loads(m_json.group(1))
+                pages = [
+                    (
+                        int(item["page"]),
+                        item.get("ext", "webp").lstrip("."),
+                        f"{img_base}/{item['page']}.{item.get('ext', 'webp').lstrip('.')}",
+                    )
+                    for item in pages_list
+                ]
+                if pages:
+                    return site_label, clean_title, pages, viewer_url
 
-        # Case B: Classic g_th JSON dictionary on gallery page (ImHentai, HentaiEra, HentaiFox, nhentai.xxx)
-        rg = requests.get(gal_url, headers=headers, timeout=15)
+            # Case B: Classic g_th JSON dictionary on gallery page (ImHentai, HentaiEra, HentaiFox, nhentai.xxx)
+            rg = sess.get(gal_url, timeout=15)
         m_gth = re.search(r"var\s+g_th\s*=\s*\$\.parseJSON\('([^']+)'\)", rg.text)
         if m_gth:
             gth_dict = json.loads(m_gth.group(1))
@@ -634,19 +636,20 @@ def search_mangafire(keyword: str) -> str | None:
 def search_mangadex(keyword: str) -> str | None:
     """Searches MangaDex API for a title with English chapters."""
     try:
-        r = requests.get(
-            "https://api.mangadex.org/manga",
-            params={"title": keyword, "limit": 5},
-            timeout=10,
-        ).json()
-        for item in r.get("data", []):
-            uuid = item["id"]
-            feed = requests.get(
-                f"https://api.mangadex.org/manga/{uuid}/feed?translatedLanguage[]=en&limit=1",
+        with requests.Session() as sess:
+            r = sess.get(
+                "https://api.mangadex.org/manga",
+                params={"title": keyword, "limit": 5},
                 timeout=10,
             ).json()
-            if feed.get("data"):
-                return f"https://mangadex.org/title/{uuid}"
+            for item in r.get("data", []):
+                uuid = item["id"]
+                feed = sess.get(
+                    f"https://api.mangadex.org/manga/{uuid}/feed?translatedLanguage[]=en&limit=1",
+                    timeout=10,
+                ).json()
+                if feed.get("data"):
+                    return f"https://mangadex.org/title/{uuid}"
     except Exception:
         pass
     return None
@@ -675,28 +678,29 @@ def resolve_manga_url(raw_input: str, status_cb=None) -> tuple[str, str]:
         uuid = md_match.group(1)
         clean_md_url = f"https://mangadex.org/title/{uuid}"
         try:
-            r = requests.get(
-                f"https://api.mangadex.org/manga/{uuid}/feed?translatedLanguage[]=en&limit=1",
-                timeout=10,
-            ).json()
-            if r.get("total", 1) == 0 and len(r.get("data", [])) == 0:
-                r_info = requests.get(
-                    f"https://api.mangadex.org/manga/{uuid}", timeout=10
+            with requests.Session() as sess:
+                r = sess.get(
+                    f"https://api.mangadex.org/manga/{uuid}/feed?translatedLanguage[]=en&limit=1",
+                    timeout=10,
                 ).json()
-                titles = r_info.get("data", {}).get("attributes", {}).get("title", {})
-                title_str = (
-                    titles.get("en")
-                    or titles.get("ja-ro")
-                    or next(iter(titles.values()), "")
-                )
-                if title_str:
-                    if status_cb:
-                        status_cb(
-                            f"No English chapters on MangaDex for '{title_str}', routing to MangaFire..."
-                        )
-                    mf_url = search_mangafire(title_str)
-                    if mf_url:
-                        return mf_url, f"MangaFire ({title_str})"
+                if r.get("total", 1) == 0 and len(r.get("data", [])) == 0:
+                    r_info = sess.get(
+                        f"https://api.mangadex.org/manga/{uuid}", timeout=10
+                    ).json()
+                    titles = r_info.get("data", {}).get("attributes", {}).get("title", {})
+                    title_str = (
+                        titles.get("en")
+                        or titles.get("ja-ro")
+                        or next(iter(titles.values()), "")
+                    )
+                    if title_str:
+                        if status_cb:
+                            status_cb(
+                                f"No English chapters on MangaDex for '{title_str}', routing to MangaFire..."
+                            )
+                        mf_url = search_mangafire(title_str)
+                        if mf_url:
+                            return mf_url, f"MangaFire ({title_str})"
         except Exception:
             pass
         return clean_md_url, "MangaDex"
@@ -774,7 +778,8 @@ def resolve_manga_url(raw_input: str, status_cb=None) -> tuple[str, str]:
     )
 
 
-def get_supported_sites_list() -> list[tuple[str, str, str]]:
+@functools.lru_cache(maxsize=1)
+def get_supported_sites_list() -> tuple[tuple[str, str, str], ...]:
     """
     Returns a categorized list of (DisplayName, DomainOrURL, CategoryGroup)
     where CategoryGroup is 'MANGA', 'DOUJIN', or 'OTHER'.
@@ -852,9 +857,10 @@ def get_supported_sites_list() -> list[tuple[str, str, str]]:
         result.append(
             (cat.capitalize(), other_sites[cat] or "Supported Extractor", "OTHER")
         )
-    return result
+    return tuple(result)
 
 
+@functools.lru_cache(maxsize=32)
 def load_font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont:
     """Loads a clean UI font on both Windows and macOS with fallback."""
     if sys.platform == "darwin":
@@ -923,9 +929,10 @@ class MangaMaidApp:
                 pass
         elif os.path.exists(mascot_icon_path):
             try:
-                icon_im = Image.open(mascot_icon_path).convert("RGBA").resize(
-                    (256, 256), Image.Resampling.LANCZOS
-                )
+                with Image.open(mascot_icon_path) as icon_raw:
+                    icon_im = icon_raw.convert("RGBA").resize(
+                        (256, 256), Image.Resampling.LANCZOS
+                    )
                 self._app_icon_photo = ImageTk.PhotoImage(icon_im)
                 self.root.iconphoto(True, self._app_icon_photo)
             except Exception:
@@ -966,20 +973,19 @@ class MangaMaidApp:
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
     def _on_close(self):
-        self.sound.stop_bgm()
+        self.sound.cleanup()
         self.root.destroy()
 
     def _prepare_visuals(self):
         """Composites the 16:9 Split-Column Layout."""
         bg_path = resource_path(os.path.join("assets", "bg_16x9.jpg"))
-        if not os.path.exists(bg_path):
-            bg_path = resource_path(os.path.join("assets", "bg.jpg"))
         logo_path = resource_path(os.path.join("assets", "logo.png"))
         mascot_path = resource_path(os.path.join("assets", "mascot.png"))
 
-        bg = Image.open(bg_path).convert("RGBA").resize(
-            (self.WIN_W, self.WIN_H), Image.Resampling.LANCZOS
-        )
+        with Image.open(bg_path) as bg_src:
+            bg = bg_src.convert("RGBA").resize(
+                (self.WIN_W, self.WIN_H), Image.Resampling.LANCZOS
+            )
 
         # Drop shadows for cards & pills
         shadow_layer = Image.new("RGBA", (self.WIN_W, self.WIN_H), (0, 0, 0, 0))
@@ -1137,55 +1143,61 @@ class MangaMaidApp:
         bg = Image.alpha_composite(bg, overlay)
 
         # 6. Composite Large Manga Maid Logo on the Left Side
-        logo_raw = Image.open(logo_path).convert("RGBA")
+        with Image.open(logo_path) as logo_src:
+            logo_raw = logo_src.convert("RGBA")
         logo_w = 576
         logo_h = int(logo_raw.height * (logo_w / logo_raw.width))
         logo_img = logo_raw.resize((logo_w, logo_h), Image.Resampling.LANCZOS)
         bg.alpha_composite(logo_img, (18, 92))
+        del logo_raw, logo_img
 
-        self.bg_image = bg
+        keep_pil = "--screenshot" in sys.argv
+        self.bg_image = bg if keep_pil else None
         self.bg_photo = ImageTk.PhotoImage(bg)
 
         # 7. Prepare Mascot Character Sprites
-        mascot_raw = Image.open(mascot_path).convert("RGBA")
+        with Image.open(mascot_path) as mascot_src:
+            mascot_raw = mascot_src.convert("RGBA")
         m_h = 416
         m_w = int(mascot_raw.width * (m_h / mascot_raw.height))
         self.mascot_base = mascot_raw.resize((m_w, m_h), Image.Resampling.LANCZOS)
+        del mascot_raw
 
-        self.mascot_normal_im, self.mascot_normal_tk = self._build_mascot_char_sprite(
+        mascot_normal_im, self.mascot_normal_tk = self._build_mascot_char_sprite(
             scale=1.0, brightness=1.0
         )
-        self.mascot_hover_im, self.mascot_hover_tk = self._build_mascot_char_sprite(
+        _, self.mascot_hover_tk = self._build_mascot_char_sprite(
             scale=1.03, brightness=1.07
         )
-        self.mascot_busy_im, self.mascot_busy_tk = self._build_mascot_char_sprite(
+        _, self.mascot_busy_tk = self._build_mascot_char_sprite(
             scale=1.0, brightness=1.03
         )
+        self.mascot_normal_im = mascot_normal_im if keep_pil else None
+        self.mascot_base = None
 
         # 8. Prepare Action CTA Pill Sprites
-        self.cta_normal_im, self.cta_normal_tk = self._build_cta_pill_sprite(
+        cta_normal_im, self.cta_normal_tk = self._build_cta_pill_sprite(
             text="Touch Me to Get Started!", mode="normal"
         )
-        self.cta_hover_im, self.cta_hover_tk = self._build_cta_pill_sprite(
+        _, self.cta_hover_tk = self._build_cta_pill_sprite(
             text="Touch Me to Get Started!", mode="hover"
         )
-        self.cta_busy_im, self.cta_busy_tk = self._build_cta_pill_sprite(
+        _, self.cta_busy_tk = self._build_cta_pill_sprite(
             text="Downloading Your Manga...", mode="busy"
         )
+        self.cta_normal_im = cta_normal_im if keep_pil else None
 
         # 9. Prepare Toggle Switch Sprites for BGM & SFX
-        self.toggle_bgm_on_im, self.toggle_bgm_on_tk = self._build_toggle_sprite(
+        toggle_bgm_on_im, self.toggle_bgm_on_tk = self._build_toggle_sprite(
             "BGM", True
         )
-        self.toggle_bgm_off_im, self.toggle_bgm_off_tk = self._build_toggle_sprite(
-            "BGM", False
-        )
-        self.toggle_sfx_on_im, self.toggle_sfx_on_tk = self._build_toggle_sprite(
+        _, self.toggle_bgm_off_tk = self._build_toggle_sprite("BGM", False)
+        toggle_sfx_on_im, self.toggle_sfx_on_tk = self._build_toggle_sprite(
             "SFX", True
         )
-        self.toggle_sfx_off_im, self.toggle_sfx_off_tk = self._build_toggle_sprite(
-            "SFX", False
-        )
+        _, self.toggle_sfx_off_tk = self._build_toggle_sprite("SFX", False)
+        self.toggle_bgm_on_im = toggle_bgm_on_im if keep_pil else None
+        self.toggle_sfx_on_im = toggle_sfx_on_im if keep_pil else None
 
     @staticmethod
     def _draw_sparkle(
@@ -1556,7 +1568,7 @@ class MangaMaidApp:
         popup.geometry(f"{pw}x{ph}+{rx}+{ry}")
 
         icon_path = resource_path(os.path.join("assets", "icon.ico"))
-        if os.path.exists(icon_path):
+        if sys.platform == "win32" and os.path.exists(icon_path):
             try:
                 popup.iconbitmap(icon_path)
             except Exception:
@@ -1657,7 +1669,7 @@ class MangaMaidApp:
         popup.geometry(f"{pw}x{ph}+{rx}+{ry}")
 
         icon_path = resource_path(os.path.join("assets", "icon.ico"))
-        if os.path.exists(icon_path):
+        if sys.platform == "win32" and os.path.exists(icon_path):
             try:
                 popup.iconbitmap(icon_path)
             except Exception:
@@ -2003,40 +2015,44 @@ class MangaMaidApp:
         self.set_status(f"{source_name}: {total_pages} pages found!")
         self._update_overall_progress()
 
-        session = requests.Session()
-        session.headers.update({"User-Agent": UA_STRING, "Referer": referer_url})
-
-        def _fetch_one(item: tuple[int, str, str]):
-            p_num, ext, img_url = item
-            local_name = f"{p_num:03d}.{ext}"
-            local_path = os.path.join(gallery_dir, local_name)
-            if os.path.exists(local_path) and os.path.getsize(local_path) > 500:
-                return p_num, local_name, local_path, True
-
-            for attempt in range(4):
-                try:
-                    resp = session.get(img_url, timeout=25)
-                    if resp.status_code == 200 and len(resp.content) > 400:
-                        with open(local_path, "wb") as f:
-                            f.write(resp.content)
-                        return p_num, local_name, local_path, False
-                except Exception:
-                    time.sleep(0.8 * (attempt + 1))
-            raise RuntimeError(f"Failed to download page {p_num} from {source_name}")
-
         downloaded_files = []
-        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-            futures = {pool.submit(_fetch_one, item): item for item in pages}
-            for fut in concurrent.futures.as_completed(futures):
-                p_num, local_name, local_path, skipped = fut.result()
-                downloaded_files.append((p_num, local_name, local_path))
-                self.pages_downloaded += 1
-                self.pages_in_current_chapter += 1
-                self._update_overall_progress()
-                action = "Skipped" if skipped else "Downloading"
-                self.set_status(
-                    f"{action} [1/1]: Page {self.pages_downloaded}/{total_pages}"
+        with requests.Session() as session:
+            session.headers.update({"User-Agent": UA_STRING, "Referer": referer_url})
+
+            def _fetch_one(item: tuple[int, str, str]):
+                p_num, ext, img_url = item
+                local_name = f"{p_num:03d}.{ext}"
+                local_path = os.path.join(gallery_dir, local_name)
+                if os.path.exists(local_path) and os.path.getsize(local_path) > 500:
+                    return p_num, local_name, local_path, True
+
+                for attempt in range(4):
+                    try:
+                        resp = session.get(img_url, timeout=25)
+                        if resp.status_code == 200 and len(resp.content) > 400:
+                            with open(local_path, "wb") as f:
+                                f.write(resp.content)
+                            return p_num, local_name, local_path, False
+                    except Exception:
+                        pass
+                    if attempt < 3:
+                        time.sleep(0.8 * (attempt + 1))
+                raise RuntimeError(
+                    f"Failed to download page {p_num} from {source_name}"
                 )
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+                futures = {pool.submit(_fetch_one, item): item for item in pages}
+                for fut in concurrent.futures.as_completed(futures):
+                    p_num, local_name, local_path, skipped = fut.result()
+                    downloaded_files.append((p_num, local_name, local_path))
+                    self.pages_downloaded += 1
+                    self.pages_in_current_chapter += 1
+                    self._update_overall_progress()
+                    action = "Skipped" if skipped else "Downloading"
+                    self.set_status(
+                        f"{action} [1/1]: Page {self.pages_downloaded}/{total_pages}"
+                    )
 
         downloaded_files.sort(key=lambda x: x[0])
         self.set_status("Packing pages into CBZ archive...")
